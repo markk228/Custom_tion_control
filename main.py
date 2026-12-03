@@ -1,11 +1,12 @@
 import asyncio
 import datetime
+import logging
 import queue
 from threading import Event, Thread
 from tion_btle import TionS3 as Breezer
-import logging
 
-# Скрываем технические сообщения DEBUG, оставляем только важные предупреждения и ошибки
+# Скрываем лишние технические сообщения DEBUG от библиотек Bluetooth и asyncio,
+# оставляем только важные предупреждения, ошибки и наши обычные print(...)
 logging.getLogger().setLevel(logging.WARNING)
 logging.getLogger("tion_btle").setLevel(logging.WARNING)
 logging.getLogger("bleak").setLevel(logging.WARNING)
@@ -38,6 +39,8 @@ def create_initial_state():
         "co2_aim": False,                  # Активно ли сейчас проветривание по CO2
         "heating_aim": False,              # Активен ли сейчас нагрев
         "cooling_aim": False,              # Активно ли сейчас охлаждение
+        "manual_mode": False,              # True, если скорость задана вручную командой speed
+        "check_requested": False,          # True, только если проверку вызвали командой check
     }
 
 
@@ -211,6 +214,10 @@ def step_cooling(data, state, settings):
 
 async def control_step(device, ble_lock, mqtt_client, state, settings):
     """Один полный цикл: читаем датчики -> принимаем решение -> отправляем на бризер."""
+    # Запоминаем, была ли эта проверка вызвана вручную командой check, и сразу сбрасываем флаг
+    is_manual_check = state["check_requested"]
+    state["check_requested"] = False
+
     data, history = mqtt_client.get_snapshot()
     now_text = datetime.datetime.now().strftime("[%Y-%m-%d %H:%M:%S]")
 
@@ -222,6 +229,13 @@ async def control_step(device, ble_lock, mqtt_client, state, settings):
             trends[name] = round(trend_val, 3)
 
     print(f"{now_text} Датчики: {data} | Тренды: {trends}")
+
+    # Если включён ручной режим — не меняем скорость автоматически,
+    # только обновляем прошлые показания датчиков и выходим из шага
+    if state["manual_mode"]:
+        print("Включён ручной режим (для возврата автоматики введите: auto)")
+        state["prev_data"] = dict(data)
+        return
 
     # Проверяем, открыто ли хотя бы одно окно
     # Используем "is WINDOW_OPENED", чтобы не перепутать False с числом 0 или None
@@ -251,17 +265,20 @@ async def control_step(device, ble_lock, mqtt_client, state, settings):
     # Отправляем команду на бризер только если настройки реально изменились
     if target != state["last_sent"]:
         await send_tuning(device, ble_lock, state, target)
+    elif is_manual_check:
+        # Это сообщение печатается ТОЛЬКО в ответ на команду check
+        print("Режим бризера менять не требуется.")
 
 
 async def control_loop(device, ble_lock, mqtt_client, state, settings, stop_event):
-    """Бесконечный цикл автоуправления: срабатывает по таймеру или по срочному датчику."""
+    """Бесконечный цикл автоуправления: срабатывает по таймеру или по срочному событию."""
     # При старте на всякий случай выключаем бризер и сразу делаем первую проверку
     await send_tuning(device, ble_lock, state, make_off_settings())
     await control_step(device, ble_lock, mqtt_client, state, settings)
 
     seconds_passed = 0
     while not stop_event.is_set():
-        # Если сработал срочный датчик (например, открыли окно) — проверяем немедленно
+        # Если сработал срочный датчик или ввели команду check/auto — проверяем немедленно
         if mqtt_client.urgent_event.is_set():
             mqtt_client.urgent_event.clear()
             await control_step(device, ble_lock, mqtt_client, state, settings)
@@ -311,8 +328,79 @@ async def handle_commands(device, ble_lock, mqtt_client, state, settings, comman
                 print(
                     f"co2={state['co2_aim']}, "
                     f"heat={state['heating_aim']}, "
-                    f"cool={state['cooling_aim']}"
+                    f"cool={state['cooling_aim']}, "
+                    f"manual={state['manual_mode']}"
                 )
+
+            elif cmd == "check":
+                if state["manual_mode"]:
+                    print("Сейчас включён ручной режим. Для пересчёта автоматикой введите: auto")
+                else:
+                    print("Запускаю пересчёт по датчикам...")
+                    state["check_requested"] = True
+                    # Поднимаем флажок срочной проверки: control_loop сразу вызовет control_step()
+                    mqtt_client.urgent_event.set()
+
+            elif cmd == "speed":
+                if state["manual_mode"]:
+                    mode_text = "ручной"
+                else:
+                    mode_text = "авто"
+
+                # Если бризер выключен — показываем скорость 0
+                if state["last_sent"]["state"] == "on":
+                    cur_speed = state["last_sent"]["fan_speed"]
+                else:
+                    cur_speed = 0
+
+                print(
+                    f"Текущая скорость: {cur_speed} "
+                    f"(режим: {mode_text}, лимит авторежима: {settings['max_user_speed']})"
+                )
+
+            elif cmd.startswith("speed "):
+                # Разбиваем ввод по пробелу, например "speed 3" -> ["speed", "3"]
+                parts = cmd.split()
+                if len(parts) == 2 and parts[1].isdigit():
+                    new_speed = int(parts[1])
+
+                    if new_speed == 0:
+                        # Скорость 0 — выключаем бризер вручную
+                        ok = await send_tuning(device, ble_lock, state, make_off_settings())
+                        if ok:
+                            state["manual_mode"] = True
+                            state["co2_aim"] = False
+                            state["heating_aim"] = False
+                            state["cooling_aim"] = False
+                            print("Бризер выключен вручную (для возврата автоматики введите: auto)")
+
+                    elif 1 <= new_speed <= 6:
+                        # Копируем текущие настройки, включаем бризер и ставим нужную скорость
+                        tuning = state["last_sent"].copy()
+                        tuning["state"] = "on"
+                        tuning["fan_speed"] = new_speed
+
+                        ok = await send_tuning(device, ble_lock, state, tuning)
+                        if ok:
+                            state["manual_mode"] = True
+                            state["co2_aim"] = False
+                            state["heating_aim"] = False
+                            state["cooling_aim"] = False
+                            print(f"Установлена ручная скорость: {new_speed} (для авторежима введите: auto)")
+                    else:
+                        print("Ошибка: скорость должна быть числом от 0 (выкл) до 6.")
+                else:
+                    print("Неверный формат. Пример: speed 3 (число от 0 до 6)")
+
+            elif cmd == "auto":
+                # Возвращаем управление автоматике и запускаем немедленную проверку датчиков
+                state["manual_mode"] = False
+                settings["co2_ctrl"] = True
+                settings["heating_ctrl"] = True
+                settings["cooling_ctrl"] = True
+                state["check_requested"] = True
+                print("Включён автоматический режим. Проверяю датчики...")
+                mqtt_client.urgent_event.set()
 
             elif cmd == "tion":
                 async with ble_lock:
@@ -329,6 +417,8 @@ async def handle_commands(device, ble_lock, mqtt_client, state, settings, comman
                         print("Ошибка сопряжения:", err)
 
             elif cmd == "reset":
+                state["manual_mode"] = False
+                state["check_requested"] = False
                 state["co2_aim"] = False
                 state["heating_aim"] = False
                 state["cooling_aim"] = False
@@ -338,6 +428,8 @@ async def handle_commands(device, ble_lock, mqtt_client, state, settings, comman
                 settings["co2_ctrl"] = False
                 settings["heating_ctrl"] = False
                 settings["cooling_ctrl"] = False
+                state["manual_mode"] = False
+                state["check_requested"] = False
                 state["co2_aim"] = False
                 state["heating_aim"] = False
                 state["cooling_aim"] = False
@@ -382,8 +474,8 @@ async def handle_commands(device, ble_lock, mqtt_client, state, settings, comman
 
             else:
                 print(
-                    "Команды: sensors, aim, tion, pair, reset, stop, "
-                    "t++/t--, co2++/co2--, s++/s--, w+/w-, exit"
+                    "Команды: sensors, aim, tion, check, speed, speed 0..6, auto, "
+                    "pair, reset, stop, t++/t--, co2++/co2--, s++/s--, w+/w-, exit"
                 )
 
         # Небольшая пауза, чтобы не нагружать процессор впустую
